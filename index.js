@@ -353,7 +353,9 @@ class SectorGeneratorService {
       merged.push({
         icao,
         name: icao,
-        coordinates: mainRing,
+        coordinates: multi.length === 1 ? multi[0] : multi,
+        main_coordinates: mainRing,
+        geometry_type: multi.length === 1 ? 'Polygon' : 'MultiPolygon',
         geometry: multi.length === 1
           ? { type: 'Polygon', coordinates: multi[0] }
           : { type: 'MultiPolygon', coordinates: multi },
@@ -390,6 +392,8 @@ class SectorGeneratorService {
       icao: item.icao,
       name: item.name,
       coordinates: item.coordinates,
+      geometry_type: item.geometry_type,
+      main_coordinates: item.main_coordinates,
     }));
     const geojson = {
       type: 'FeatureCollection',
