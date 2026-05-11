@@ -6,7 +6,7 @@ require('dotenv').config();
 
 class AppConfig {
   constructor() {
-    this.dbPath = process.env.DB_PATH || './database/e_dfd_PMDG.s3db';
+    this.dbPath = process.env.DB_PATH;
     this.distDir = path.join(__dirname, 'dist');
     this.appJsonPath = path.join(this.distDir, 'app.json');
     this.geoJsonPath = path.join(this.distDir, 'app.geojson');
