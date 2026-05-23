@@ -388,13 +388,25 @@ class SectorGeneratorService {
     }
 
     const merged = SectorGeneratorService.mergeByUnion(rawItems);
-    const app = merged.map((item) => ({
-      icao: item.icao,
-      name: item.name,
-      coordinates: item.coordinates,
-      geometry_type: item.geometry_type,
-      main_coordinates: item.main_coordinates,
-    }));
+    const app = merged.map((item) => {
+      const feature = {
+        type: 'Feature',
+        properties: {
+          icao: item.icao,
+          name: item.name,
+        },
+        geometry: item.geometry,
+      };
+      return {
+        type: 'app',
+        icao: item.icao,
+        name: item.name,
+        geojson: {
+          type: 'FeatureCollection',
+          features: [feature],
+        },
+      };
+    });
     const geojson = {
       type: 'FeatureCollection',
       features: merged.map((item) => ({
