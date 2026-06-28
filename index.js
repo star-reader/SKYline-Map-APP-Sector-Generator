@@ -1,7 +1,6 @@
 const fs = require('fs');
 const path = require('path');
 const sqlite3 = require('sqlite3').verbose();
-const polygonClipping = require('polygon-clipping');
 require('dotenv').config();
 
 class AppConfig {
@@ -29,6 +28,20 @@ class FileOutputService {
   writeJson(appData, geojsonData) {
     fs.writeFileSync(this.config.appJsonPath, JSON.stringify(appData, null, 2));
     fs.writeFileSync(this.config.geoJsonPath, JSON.stringify(geojsonData, null, 2));
+  }
+
+  writeLists(appData) {
+    const ctrList = appData.filter(s => s.icao.endsWith('_CTR')).map(s => s.icao);
+    const appList = appData.filter(s => s.icao.endsWith('_APP')).map(s => s.icao);
+    fs.writeFileSync(
+      path.join(this.config.distDir, 'CTR_list.txt'),
+      ctrList.join('\n') + '\n'
+    );
+    fs.writeFileSync(
+      path.join(this.config.distDir, 'APP_list.txt'),
+      appList.join('\n') + '\n'
+    );
+    return { ctrCount: ctrList.length, appCount: appList.length };
   }
 }
 
@@ -118,17 +131,6 @@ class GeoMath {
     const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     return R * c;
   }
-
-  static polygonAreaAbs(coords) {
-    if (!Array.isArray(coords) || coords.length < 3) return 0;
-    let area = 0;
-    for (let i = 0; i < coords.length - 1; i += 1) {
-      const [x1, y1] = coords[i];
-      const [x2, y2] = coords[i + 1];
-      area += (x1 * y2) - (x2 * y1);
-    }
-    return Math.abs(area / 2);
-  }
 }
 
 class ControlledAirspaceGrouper {
@@ -146,11 +148,45 @@ class ControlledAirspaceGrouper {
     return c.startsWith('Z') || c.startsWith('VHHH') || c.startsWith('VHMC');
   }
 
-  static detectType(name) {
+  // Returns 'CTR', 'APP', or 'TMA' (TMA is kept distinct for dedup logic).
+  static detectRawType(name) {
     const n = ` ${String(name || '').toUpperCase()} `;
-    if (n.includes(' APP ')) return 'APP';
     if (n.includes(' CTA ') || n.includes(' CTR ')) return 'CTR';
+    if (n.includes(' TMA ')) return 'TMA';
+    if (n.includes(' APP ') || n.includes(' APPROACH ')) return 'APP';
     return null;
+  }
+
+  // Returns true if the name contains a trailing sector-code token → 分扇 record.
+  // e.g. "BEIJING APP CTL ZBAAAP03S", "ZHUHAI TMA ZGJDTM07", "GUANGZHOU CTA ZGGGAR29" → true
+  //      "ZHUHAI TMA", "BEIJING APPROACH CONTROL AREA", "BEIJING CTA" → false
+  static hasSectorCode(name) {
+    const words = String(name || '').toUpperCase().split(/\s+/);
+    return words.some(w =>
+      w.length >= 5 && /\d/.test(w) && (/^Z[A-Z]{3}/.test(w) || /^VH[A-Z]{2}/.test(w))
+    );
+  }
+
+  // Extracts the 4-char ICAO prefix from a sector code token in a 分扇 name.
+  // "ZHUHAI TMA ZGJDTM07" → "ZGJD", "BEIJING APP CTL ZBAAAP03S" → "ZBAA"
+  static extractSectorIcao(name) {
+    const words = String(name || '').toUpperCase().split(/\s+/);
+    const token = words.find(w =>
+      w.length >= 5 && /\d/.test(w) && (/^Z[A-Z]{3}/.test(w) || /^VH[A-Z]{2}/.test(w))
+    );
+    if (!token) return null;
+    const m = token.match(/^(Z[A-Z]{3}|VH[A-Z]{2})/);
+    return m ? m[1] : null;
+  }
+
+  // Strips the sector-code token from a 分扇 name to get the base airspace name.
+  // "ZHUHAI TMA ZGJDTM07" → "ZHUHAI TMA", "GUANGZHOU CTA ZGGGAR29" → "GUANGZHOU CTA"
+  static getBaseName(name) {
+    const words = String(name || '').toUpperCase().split(/\s+/);
+    return words
+      .filter(w => !(w.length >= 5 && /\d/.test(w) && (/^Z[A-Z]{3}/.test(w) || /^VH[A-Z]{2}/.test(w))))
+      .join(' ')
+      .trim();
   }
 
   static makeGroupKey(row) {
@@ -164,16 +200,50 @@ class ControlledAirspaceGrouper {
 
   static group(rows) {
     this.fillForwardName(rows);
+
+    // First pass: build (center|type|baseName) → derived ICAO from 分扇 sector-code tokens.
+    // This lets us name "ZHUHAI TMA" as ZGJD_APP instead of ZGSZ_APP when airspace_center
+    // is the controlling facility (ZGSZ) but the actual airspace belongs to another ICAO (ZGJD).
+    const subSectorIcaoMap = new Map();
+    for (const row of rows) {
+      if (!this.isTargetCenter(row.airspace_center)) continue;
+      if (row.multiple_code === null || row.multiple_code === 'Z') continue;
+      if (!this.hasSectorCode(row._name_filled)) continue;
+      const derived = this.extractSectorIcao(row._name_filled);
+      if (!derived) continue;
+      const center = String(row.airspace_center || '').trim().toUpperCase();
+      const baseName = this.getBaseName(row._name_filled);
+      const mapKey = `${center}|${row.airspace_type || ''}|${baseName}`;
+      if (!subSectorIcaoMap.has(mapKey)) subSectorIcaoMap.set(mapKey, derived);
+    }
+
     const grouped = new Map();
 
     for (const row of rows) {
       if (!this.isTargetCenter(row.airspace_center)) continue;
-      const type = this.detectType(row._name_filled);
-      if (!type) continue;
+      // Only 'Z' (complete boundary) and null (standalone, no sub-sectors) are 合扇.
+      // 'A'–'Y' are always 分扇 sub-components.
+      if (row.multiple_code !== null && row.multiple_code !== 'Z') continue;
+      const rawType = this.detectRawType(row._name_filled);
+      if (!rawType) continue;
+      // Belt-and-suspenders: also drop any record whose name contains an embedded sector code.
+      if (this.hasSectorCode(row._name_filled)) continue;
 
       const key = this.makeGroupKey(row);
-      if (!grouped.has(key)) grouped.set(key, []);
-      grouped.get(key).push(row);
+      if (!grouped.has(key)) {
+        const center = String(row.airspace_center || '').trim().toUpperCase();
+        const nameUpper = String(row._name_filled || '').toUpperCase().trim();
+        const mapKey = `${center}|${row.airspace_type || ''}|${nameUpper}`;
+        const derivedCenter = subSectorIcaoMap.get(mapKey) || center;
+        grouped.set(key, {
+          rows: [],
+          rawType,
+          name: row._name_filled,
+          center: derivedCenter,
+          multipleCode: row.multiple_code,
+        });
+      }
+      grouped.get(key).rows.push(row);
     }
 
     return grouped;
@@ -298,128 +368,89 @@ class SectorGeneratorService {
     this.geometryBuilder = new AirspaceGeometryBuilder(config);
   }
 
-  static toMultiPolygonCoords(geometryCoords) {
-    if (!Array.isArray(geometryCoords) || !geometryCoords.length) return [];
-    if (!Array.isArray(geometryCoords[0])) return [];
-    if (!Array.isArray(geometryCoords[0][0])) return [];
-    if (!Array.isArray(geometryCoords[0][0][0])) {
-      return [geometryCoords];
-    }
-    return geometryCoords;
-  }
-
-  static mergeByUnion(items) {
-    const byIcao = new Map();
-    for (const item of items) {
-      if (!byIcao.has(item.icao)) byIcao.set(item.icao, []);
-      byIcao.get(item.icao).push(item);
-    }
-
-    const merged = [];
-
-    for (const [icao, list] of byIcao.entries()) {
-      let unionCoords = null;
-
-      for (const item of list) {
-        const poly = [item.coordinates];
-        if (!unionCoords) {
-          unionCoords = poly;
-          continue;
-        }
-        try {
-          unionCoords = polygonClipping.union(unionCoords, poly);
-        } catch (err) {
-          // 单个几何异常时保底继续，避免全量中断
-          continue;
-        }
-      }
-
-      if (!unionCoords || !unionCoords.length) continue;
-
-      const multi = SectorGeneratorService.toMultiPolygonCoords(unionCoords);
-      let mainRing = null;
-      let maxArea = -1;
-      for (const polygon of multi) {
-        if (!polygon.length) continue;
-        const outer = polygon[0];
-        const area = GeoMath.polygonAreaAbs(outer);
-        if (area > maxArea) {
-          maxArea = area;
-          mainRing = outer;
-        }
-      }
-      if (!mainRing || mainRing.length < 4) continue;
-
-      merged.push({
-        icao,
-        name: icao,
-        coordinates: multi.length === 1 ? multi[0] : multi,
-        main_coordinates: mainRing,
-        geometry_type: multi.length === 1 ? 'Polygon' : 'MultiPolygon',
-        geometry: multi.length === 1
-          ? { type: 'Polygon', coordinates: multi[0] }
-          : { type: 'MultiPolygon', coordinates: multi },
-      });
-    }
-
-    return merged;
-  }
-
   build(rows) {
     const grouped = ControlledAirspaceGrouper.group(rows);
-    const rawItems = [];
 
-    for (const groupRows of grouped.values()) {
+    // Step 1: Build one polygon per DB group. airspace_center is the correct ICAO for 合扇 records.
+    const rawItems = [];
+    for (const { rows: groupRows, rawType, center, multipleCode } of grouped.values()) {
       if (!groupRows.length) continue;
 
-      const center = String(groupRows[0].airspace_center || '').trim().toUpperCase();
-      const type = ControlledAirspaceGrouper.detectType(groupRows[0]._name_filled);
-      if (!center || !type) continue;
+      const icao = center;
+      if (!icao) continue;
 
-      const name = `${center}_${type}`;
-      const coordinates = this.geometryBuilder.buildCoordinates(groupRows);
-      if (coordinates.length < 4) continue;
+      const ring = this.geometryBuilder.buildCoordinates(groupRows);
+      if (ring.length < 4) continue;
 
-      rawItems.push({
-        icao: name,
-        name,
-        coordinates,
-      });
+      rawItems.push({ icao, rawType, ring, multipleCode });
     }
 
-    const merged = SectorGeneratorService.mergeByUnion(rawItems);
-    const app = merged.map((item) => {
-      const feature = {
+    // Step 2: Find ICAOs that have at least one explicit APP record.
+    const icaosWithExplicitApp = new Set(
+      rawItems.filter(g => g.rawType === 'APP').map(g => g.icao)
+    );
+
+    // Step 3: Drop TMA records for airports that already have an explicit APP record.
+    // Lone TMA records (no matching APP) are promoted to APP.
+    const afterTmaDedup = rawItems.filter(g =>
+      !(g.rawType === 'TMA' && icaosWithExplicitApp.has(g.icao))
+    );
+
+    // Step 4: When the same output key (e.g. ZBAA_CTR) has both a multi='Z' record and a
+    // multi=null record (different airspace_type, same center), keep only the 'Z' record.
+    // This drops subordinate airport CTR / military zones that share the center ICAO.
+    const byOutputKey = new Map();
+    for (const g of afterTmaDedup) {
+      const outputType = g.rawType === 'CTR' ? 'CTR' : 'APP';
+      const k = `${g.icao}_${outputType}`;
+      if (!byOutputKey.has(k)) byOutputKey.set(k, []);
+      byOutputKey.get(k).push(g);
+    }
+    const filtered = [];
+    for (const items of byOutputKey.values()) {
+      const hasZ = items.some(i => i.multipleCode === 'Z');
+      filtered.push(...items.filter(i => !hasZ || i.multipleCode === 'Z'));
+    }
+
+    // Step 5: Assign output type and collect rings per sector key.
+    const sectorMap = new Map(); // "ZBAA_APP" → ring[]
+    for (const g of filtered) {
+      const outputType = g.rawType === 'CTR' ? 'CTR' : 'APP';
+      const sectorKey = `${g.icao}_${outputType}`;
+      if (!sectorMap.has(sectorKey)) sectorMap.set(sectorKey, []);
+      sectorMap.get(sectorKey).push(g.ring);
+    }
+
+    // Step 5: Build app.json and app.geojson output.
+    const app = [];
+    const allFeatures = [];
+
+    for (const [sectorKey, rings] of sectorMap.entries()) {
+      const features = rings.map(ring => ({
         type: 'Feature',
-        properties: {
-          icao: item.icao,
-          name: item.name,
-        },
-        geometry: item.geometry,
-      };
-      return {
+        properties: { icao: sectorKey, name: sectorKey },
+        geometry: { type: 'Polygon', coordinates: [ring] },
+      }));
+
+      app.push({
         type: 'app',
-        icao: item.icao,
-        name: item.name,
+        icao: sectorKey,
+        name: sectorKey,
         geojson: {
           type: 'FeatureCollection',
-          features: [feature],
+          features,
         },
-      };
-    });
+      });
+
+      allFeatures.push(...features);
+    }
+
     const geojson = {
       type: 'FeatureCollection',
-      features: merged.map((item) => ({
-        type: 'Feature',
-        properties: {
-          icao: item.icao,
-          name: item.name,
-        },
-        geometry: item.geometry,
-      })),
+      features: allFeatures,
     };
 
-    return { app, geojson, rawCount: rawItems.length };
+    return { app, geojson, rawCount: rawItems.length, filteredCount: afterTmaDedup.length };
   }
 }
 
@@ -432,15 +463,19 @@ async function main() {
   outputService.ensureDistDir();
 
   const rows = await repository.readControlledAirspace();
-  const { app, geojson, rawCount } = generator.build(rows);
+  const { app, geojson, rawCount, filteredCount } = generator.build(rows);
 
   outputService.writeJson(app, geojson);
+  const { ctrCount, appCount } = outputService.writeLists(app);
 
   console.log(`读取记录数: ${rows.length}`);
-  console.log(`初始扇区数(含重复边框): ${rawCount}`);
-  console.log(`最终扇区数(每个APP/CTR union后): ${app.length}`);
+  console.log(`原始扇区数: ${rawCount}`);
+  console.log(`去重后扇区数(TMA被对应APP覆盖后): ${filteredCount}`);
+  console.log(`最终输出扇区数(按ICAO_TYPE合并): ${app.length} (CTR: ${ctrCount}, APP: ${appCount})`);
   console.log(`已输出: ${config.appJsonPath}`);
   console.log(`已输出: ${config.geoJsonPath}`);
+  console.log(`已输出: dist/CTR_list.txt (${ctrCount} 条)`);
+  console.log(`已输出: dist/APP_list.txt (${appCount} 条)`);
 }
 
 main().catch((err) => {
